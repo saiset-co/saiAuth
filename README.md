@@ -1,418 +1,203 @@
-# github.com/saiset-co/sai-auth
+# sai-auth
 
-Микросервис авторизации и управления доступом для экосистемы SAI, построенный на базе SAI Service Framework.
+Authentication and authorization service for the [saiSET](https://github.com/saiset-co) ecosystem, written in Go and built on [sai-service](https://github.com/saiset-co/sai-service).
 
-## Основные возможности
+The service manages users, roles and reference tokens. A calling service submits the token, service name, HTTP method, path and request parameters to a verification endpoint. Authorization checks combine inherited roles with constraints on the requested data.
 
-- **Единая точка аутентификации** для всех микросервисов SAI
-- **Гибкая система ролей** с наследованием и ограничениями
-- **Reference Token** аутентификация с кэшированием в Redis
-- **Компиляция разрешений** с поддержкой плейсхолдеров
-- **Rate limiting** по пользователям
-- **Суперпользователь** с неограниченным доступом
-- **REST API** с автоматической документацией
+## Capabilities
 
-## Быстрый старт
+- Login by username or email, access and refresh tokens, token refresh and logout.
+- User and role management, including role assignment and inheritance.
+- Permission matching by microservice, HTTP method and path.
+- Required and restricted request parameters, including values derived from the user profile.
+- A reusable Go authentication provider for services built with sai-service.
+- An administration interface and documented HTTP routes.
 
-### С Docker Compose (рекомендуется)
+## Architecture
 
-```bash
-# Клонируем репозиторий
-git clone <repository-url>
-cd github.com/saiset-co/sai-auth
+| Component | Responsibility |
+| --- | --- |
+| [cmd/main.go](cmd/main.go) | Service construction, dependency wiring and HTTP routes |
+| [internal/handlers](internal/handlers) | Authentication, user and role HTTP handlers |
+| [internal/service](internal/service) | Authentication lifecycle, role management and permission compilation |
+| [internal/repository](internal/repository) | Repository contracts and role persistence adapter |
+| [internal/storage](internal/storage) | User and token persistence adapters, plus Redis implementations |
+| [pkg/providers](pkg/providers) | Authentication provider for other Go services |
+| [pkg/middleware](pkg/middleware) | Optional Redis-backed per-user rate limiting |
+| [types](types) | Configuration and request/response types |
 
-# Запускаем все сервисы
-make up
+The current executable uses the configured SAI Storage HTTP client for users, roles and tokens. Token records include compiled permissions. Although Redis implementations exist in the repository, the entry point selects `NewMongoTokenRepository()`; Redis is not the active token store in this wiring.
 
-# Проверяем статус
-make status
+The rate-limit middleware also requires explicit integration. Its presence in the source and configuration template does not mean it is registered by the current entry point.
 
-# Смотрим логи
-make logs
+## Run locally
+
+Requirements:
+
+- Go 1.24.2 or later, as declared in [go.mod](go.mod).
+- A reachable [sai-storage](https://github.com/saiset-co/sai-storage) service with its database configured.
+- Make and `envsubst` for local configuration generation, or Docker with Docker Compose for a container deployment.
+
+```sh
+git clone https://github.com/saiset-co/sai-auth.git
+cd sai-auth
+cp .env.example .env
 ```
 
-Сервисы будут доступны на:
-- **github.com/saiset-co/sai-auth**: http://localhost:8081
-- **SAI-Storage**: http://localhost:8080
-- **MongoDB Express**: http://localhost:8082
-- **API Documentation**: http://localhost:8081/docs
+Edit `.env` before starting. Set the storage URL and credentials, choose the incoming authentication provider, and replace the example credentials. For local execution, use a storage URL reachable from the host. For containers, the default `http://sai-storage:8080` expects that service on the `sai-network` Docker network.
 
-### Локальная разработка
+### Docker Compose
 
-```bash
-# Установка зависимостей
-make deps
+```sh
+docker compose up -d --build
+docker compose ps
+docker compose logs -f sai-auth
+```
 
-# Создание конфигурации
+This repository's [docker-compose.yml](docker-compose.yml) starts **sai-auth only**. Storage and its database must be provisioned separately.
+
+With the example environment, the container listens on port 8080 and is published on host port 8082:
+
+- Health: `http://localhost:8082/health`
+- API documentation: `http://localhost:8082/docs`
+
+The health and documentation endpoints depend on their corresponding configuration flags.
+
+### Go process
+
+```sh
+go mod download
 make config
-
-# Запуск (требует Redis и SAI-Storage)
-make run
+go run ./cmd
 ```
 
-## Архитектура
+The local process uses `SERVER_PORT`, which is 8080 in the example environment. Choose a different port if another local service already uses it. After editing `.env`, regenerate `config.yml` with `make config`.
 
-### Технологии
-- **Framework**: SAI Service Framework (FastHTTP)
-- **Database**: MongoDB через SAI-Storage
-- **Cache**: Redis для токенов и rate limiting
-- **Language**: Go 1.21+
+## HTTP API
 
-### Структура проекта
+Routes are registered in [cmd/main.go](cmd/main.go).
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/v1/auth/login` | Authenticate and return user, tokens and permissions |
+| POST | `/api/v1/auth/refresh` | Replace a token pair |
+| POST | `/api/v1/auth/logout` | Invalidate the supplied access token's record |
+| GET | `/api/v1/auth/me` | Return the current user and permissions |
+| POST | `/api/v1/auth/verify` | Verify a token and a requested operation |
+| GET, POST, PUT, DELETE | `/api/v1/users/` | Manage users |
+| POST | `/api/v1/users/assign-roles` | Assign roles |
+| POST | `/api/v1/users/remove-roles` | Remove roles |
+| GET, POST, PUT, DELETE | `/api/v1/roles/` | Manage roles |
+| GET | `/api/v1/roles/permissions` | Inspect compiled role permissions |
+| POST | `/api/v1/roles/permissions` | Test a user's permissions against an operation |
+
+### Login
+
+Use the `user` field for either a username or an email address:
+
+```sh
+curl -X POST http://localhost:8082/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"user":"example-user","password":"replace-with-your-password"}'
 ```
-github.com/saiset-co/sai-auth/
-├── cmd/main.go                 # Точка входа
-├── internal/
-│   ├── auth/providers/         # Auth provider для других сервисов
-│   ├── handlers/              # HTTP обработчики
-│   ├── middleware/            # Rate limiting middleware
-│   ├── models/               # Модели данных
-│   ├── repository/           # Интерфейсы репозиториев
-│   ├── service/              # Бизнес логика
-│   └── storage/              # MongoDB и Redis адаптеры
-├── types/                    # Типы конфигурации и запросов
-└── docker-compose.yml        # Docker окружение
-```
 
-## API Endpoints
+An ordinary active user needs an assigned role to log in. The superuser is exempt from that role requirement.
 
-### Аутентификация
-- `POST /api/v1/auth/login` - Вход в систему
-- `POST /api/v1/auth/refresh` - Обновление токена
-- `POST /api/v1/auth/logout` - Выход из системы
-- `GET /api/v1/roles` - Список ролей
-- `POST /api/v1/roles` - Создание роли
-- `PUT /api/v1/roles` - Обновление роли
-- `DELETE /api/v1/roles` - Удаление роли
-- `GET /api/v1/roles/permissions` - Скомпилированные разрешения роли
-- `POST /api/v1/roles/permissions` - Тестирование разрешений
+### Verify an operation
 
-## Примеры использования
-
-### Создание пользователя
-```bash
-curl -X POST http://localhost:8081/api/v1/users \
-  -H "Content-Type: application/json" \
+```sh
+curl -X POST http://localhost:8082/api/v1/auth/verify \
+  -H 'Content-Type: application/json' \
   -d '{
-    "username": "john.doe",
-    "email": "john@example.com", 
-    "password": "password123",
-    "data": {
-      "first_name": "John",
-      "last_name": "Doe",
-      "department": "IT"
-    }
-  }'
-```
-
-### Создание роли с разрешениями
-```bash
-curl -X POST http://localhost:8081/api/v1/roles \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "content_manager",
-    "permissions": [
-      {
-        "microservice": "sai-storage",
-        "method": "GET",
-        "path": "/api/v1/documents",
-        "rates": [
-          {
-            "limit": 100,
-            "window": "60s"
-          }
-        ],
-        "required_params": [
-          {
-            "param": "collection",
-            "any_value": ["articles", "news"]
-          },
-          {
-            "param": "filter.author_id",
-            "value": "$.internal_id"
-          }
-        ],
-        "restricted_params": [
-          {
-            "param": "collection", 
-            "any_value": ["users", "admin_logs"]
-          }
-        ]
-      }
-    ]
-  }'
-```
-
-### Вход в систему
-```bash
-curl -X POST http://localhost:8081/api/v1/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{
-    "username": "john.doe",
-    "password": "password123"
-  }'
-```
-
-### Проверка токена (для микросервисов)
-```bash
-curl -X POST http://localhost:8081/api/v1/auth/verify \
-  -H "Content-Type: application/json" \
-  -d '{
-    "token": "your-access-token",
+    "token": "replace-with-access-token",
     "microservice": "sai-storage",
-    "method": "GET", 
+    "method": "GET",
     "path": "/api/v1/documents",
     "request_params": {
-      "collection": "articles",
-      "filter": {
-        "author_id": "user_12345",
-        "status": "published"
-      }
+      "collection": "reports",
+      "filter": {"author_id": "user_123"}
     }
   }'
 ```
 
-## Система разрешений
+The response includes `allowed`, `user_id` and, when applicable, `modified_params` or a reason for denial. A successful HTTP response alone is not an authorization decision; the caller must check `allowed`.
 
-### Структура разрешения
+## Permission model
+
+Example permission object within a role:
+
 ```json
 {
   "microservice": "sai-storage",
   "method": "GET",
   "path": "/api/v1/documents",
-  "rates": [
-    {"limit": 100, "window": "60s"}
-  ],
   "required_params": [
-    {
-      "param": "collection",
-      "any_value": ["articles", "news"]
-    }
+    {"param": "collection", "value": "reports"},
+    {"param": "filter.author_id", "value": "$.internal_id"}
   ],
-  "restricted_params": [
-    {
-      "param": "collection",
-      "any_value": ["users", "admin_logs"] 
-    }
-  ]
+  "restricted_params": []
 }
 ```
 
-### Типы параметров
-- **value: "\*"** - параметр обязателен, любое значение
-- **value: "concrete"** - конкретное значение
-- **value: "$.field"** - подстановка из профиля пользователя
-- **any_value: ["val1", "val2"]** - одно из значений
-- **all_values: ["val1", "val2"]** - все значения (для массивов)
+During compilation, `$.internal_id` is resolved from the user record. A request must then include the required parameters with values satisfying the compiled rules.
 
-### Плейсхолдеры
-- `$.internal_id` → ID пользователя
-- `$.data.department` → Отдел пользователя
-- `$.data.teams` → Команды пользователя (преобразуется в any_value)
+- `value` expresses a single value; `"*"` accepts any present value.
+- `any_value` and `all_values` express alternative and array-value constraints.
+- `$.data.<field>` can resolve values from user profile data.
+- Active parent roles are collected recursively, with an inheritance-depth limit.
+- Restricted parameters are checked before required parameters.
 
-### Наследование ролей
-- Дочерние роли наследуют разрешения родительских
-- Максимальная глубина наследования: 5 уровней
-- `restricted_params` имеют приоритет над `required_params`
-- Максимум 10 ролей на пользователя
-- Максимум 50 разрешений на роль
+These checks apply to the operation submitted for verification. The calling application remains responsible for enforcing the decision and using the checked parameters when accessing data. See [permission_service.go](internal/service/permission_service.go) for the matching and merging rules.
 
-## Интеграция с другими сервисами
+## Integrate with sai-service
 
-### Auth Provider для SAI Service
+Register the exported provider after initializing the service:
+
 ```go
-// В main.go микросервиса
-import "github.com/saiset-co/sai-auth/internal/auth/providers"
+import (
+    "github.com/saiset-co/sai-auth/pkg/providers"
+    "github.com/saiset-co/sai-service/sai"
+)
 
-func setupAuth() {
-    saiAuthProvider := providers.NewSaiAuthProvider("http://github.com/saiset-co/sai-auth:8080")
-    
-    // Регистрация в SAI Service
-    authProvider := sai.AuthProvider()
-    authProvider.Register("sai_auth", saiAuthProvider)
+provider := providers.NewSaiAuthProvider(
+    "my-service",
+    "http://sai-auth:8080",
+)
+if err := sai.RegisterAuthProvider("sai-auth", provider); err != nil {
+    return err
 }
 ```
 
-### Конфигурация микросервиса
+The snippet belongs inside a function that returns an error. Enable the corresponding middleware in the service configuration:
+
 ```yaml
 middlewares:
+  enabled: true
   auth:
     enabled: true
-    weight: 60
+    weight: 70
     params:
-      provider: "sai_auth"
-
-auth_providers:
-  sai_auth:
-    params:
-      auth_service_url: "http://github.com/saiset-co/sai-auth:8080"
-      timeout: "30s"
+      provider: sai-auth
 ```
 
-## Конфигурация
+The provider accepts `Authorization: Bearer <token>` and `Authorization: Token <token>`. It calls the verification endpoint and stores the returned user ID and parameters in the request context.
 
-### Переменные окружения
-```bash
-# Сервер
-SERVER_HOST=0.0.0.0
-SERVER_PORT=8080
+## Configuration and bootstrap
 
-# SAI Storage
-STORAGE_URL=http://localhost:8080
-STORAGE_USERNAME=
-STORAGE_PASSWORD=
+[.env.example](.env.example) and [config.template.yml](config.template.yml) define the supported environment setup. Access-token lifetime, refresh-token lifetime and bcrypt cost are configurable.
 
-# Redis  
-REDIS_HOST=localhost
-REDIS_PORT=6379
-REDIS_PASSWORD=
-REDIS_DB=0
+When the user store is empty, the current verifier grants bootstrap access; the first created user becomes a superuser. Complete this bootstrap in a controlled environment before exposing the service to application users.
 
-# Аутентификация
-ACCESS_TOKEN_TTL=3600s
-REFRESH_TOKEN_TTL=86400s
-BCRYPT_COST=12
-SECRET_KEY=your-secret-key
+The current verification path bypasses ordinary permission checks for superusers. The `super_user.allowed_ips` configuration field is not enforced in that path.
 
-# Суперпользователь
-SUPER_USER_IP_1=127.0.0.1
-SUPER_USER_IP_2=::1
+The example environment enables request-header and request-body logging. Configure those settings to avoid recording passwords and tokens in a deployed service.
 
-# Логирование
-LOG_LEVEL=info
+## Development
+
+```sh
+go build ./cmd
+go vet ./...
 ```
 
-## Разработка
+Related projects: [sai-service](https://github.com/saiset-co/sai-service), [sai-storage](https://github.com/saiset-co/sai-storage), [sai-crud](https://github.com/saiset-co/sai-crud).
 
-### Команды Make
-```bash
-make help          # Список команд
-make deps           # Загрузка зависимостей
-make build          # Сборка приложения
-make run            # Запуск локально
-make test           # Тесты
-make docker-build   # Сборка Docker образа
-make up             # Запуск всех сервисов
-make logs           # Просмотр логов
-make clean          # Очистка
-```
-
-### Требования для разработки
-- Go 1.21+
-- Docker и Docker Compose
-- Make
-
-### Структура тестов
-```bash
-# Юнит тесты
-make test
-
-# Интеграционные тесты  
-make test-integration
-
-# Покрытие кода
-make test-coverage
-```
-
-## Безопасность
-
-### Хеширование паролей
-- **bcrypt** с cost 12
-- Автоматическое хеширование при создании/обновлении пользователей
-
-### Токены
-- **Reference tokens** с хранением в Redis
-- Конфигурируемое время жизни access/refresh токенов
-- Автоматическая инвалидация при logout
-
-### Суперпользователь
-- Первый зарегистрированный пользователь
-- Доступ ко всем сервисам без ограничений
-- IP whitelist для дополнительной безопасности
-
-### Rate Limiting
-- Per-user ограничения на основе разрешений ролей
-- Гибкая настройка лимитов через Redis
-- Поддержка multiple rate windows
-
-## Мониторинг
-
-### Health Check
-```bash
-curl http://localhost:8081/health
-```
-
-### Метрики
-- Встроенные метрики SAI Service
-- Доступны на `/metrics` (Prometheus format)
-- Memory метрики по умолчанию
-
-### Логирование
-- Структурированное логирование через SAI Logger
-- Конфигурируемый уровень логирования
-- Поддержка console и JSON форматов
-
-## Производительность
-
-### Технические требования (из ТЗ)
-- **Время ответа авторизации**: < 50ms (99-й перцентиль)
-- **Пропускная способность**: > 1000 RPS на инстансе
-- **Кэширование**: Скомпилированные разрешения в Redis
-
-### Оптимизации
-- FastHTTP для максимальной производительности
-- Redis кэширование токенов и разрешений
-- Компиляция разрешений при назначении ролей
-- Connection pooling для MongoDB
-
-## Troubleshooting
-
-### Проверка состояния сервисов
-```bash
-make status
-make health
-```
-
-### Просмотр логов
-```bash
-make logs              # Все сервисы
-make logs-auth         # Только github.com/saiset-co/sai-auth
-make logs-storage      # Только SAI-Storage  
-make logs-redis        # Только Redis
-```
-
-### Подключение к базам данных
-```bash
-make mongo-shell       # MongoDB
-make redis-cli         # Redis
-```
-
-### Сброс окружения
-```bash
-make dev-reset         # Пересоздание контейнеров
-make clean-all         # Полная очистка
-```
-
-## Лицензия
-
-MIT License - см. [LICENSE](LICENSE) файл для деталей.
-
-## Поддержка
-
-Для вопросов и проблем создавайте issue в репозитории или обращайтесь к команде разработки./auth/me` - Информация о пользователе
-- `POST /api/v1/auth/verify` - Проверка токена (для микросервисов)
-
-### Управление пользователями
-- `GET /api/v1/users` - Список пользователей
-- `POST /api/v1/users` - Создание пользователя
-- `PUT /api/v1/users` - Обновление пользователя
-- `DELETE /api/v1/users` - Удаление пользователя
-- `POST /api/v1/users/assign-roles` - Назначение ролей
-- `POST /api/v1/users/remove-roles` - Удаление ролей
-
-### Управление ролями
-- `GET /api/v1/roles` - Список ролей
-- `POST /api/v1/roles` - Создание роли
-- `PUT /api/v1/roles` - Обновление роли
-- `DELETE /api/v1/roles` - Удаление роли
-- `GET /api/v1
